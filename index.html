@@ -1,0 +1,180 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>3D Motion</title>
+<style>
+body{margin:0;overflow:hidden;background:#27323a;color:#f2f5f3;font:14px system-ui,sans-serif}
+#ui{position:fixed;left:0;right:0;bottom:0;padding:10px;display:flex;flex-wrap:wrap;gap:6px;background:#172026}
+[hidden]{display:none!important}button,label{font:inherit;padding:8px 12px;border:0;border-radius:4px;background:#f2f5f3;color:#172026;cursor:pointer}
+#vr{background:#ffcf3f;font-weight:700}
+#s{position:fixed;top:10px;left:12px;right:12px}
+</style></head><body>
+<div id="s">Loading…</div>
+<div id="ui"><button id="vr">Enter VR</button><label>Import prop<input id="f" type="file" accept=".glb" hidden></label><label>Import avatar<input id="av" type="file" accept=".glb" hidden></label><label>Import map<input id="mp" type="file" accept=".glb" hidden></label></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/GLTFLoader.js"></script>
+<script>
+const T=THREE,V=(x=0,y=0,z=0)=>new T.Vector3(x,y,z),Q=()=>new T.Quaternion(),$=id=>document.getElementById(id);
+const R=new T.WebGLRenderer({antialias:true});R.setPixelRatio(devicePixelRatio);R.setSize(innerWidth,innerHeight);R.xr.enabled=true;R.outputEncoding=T.sRGBEncoding;document.body.prepend(R.domElement);
+const S=new T.Scene();S.background=new T.Color(0x27323a);
+const cam=new T.PerspectiveCamera(70,innerWidth/innerHeight,.05,100),dolly=new T.Group();cam.position.set(0,1.6,1.4);dolly.add(cam);S.add(dolly);
+const grid=new T.GridHelper(20,40,0x8fa3ad,0x47565f);S.add(new T.HemisphereLight(0xffffff,0x404850,1.1),grid);
+const mat=c=>new T.MeshStandardMaterial({color:c});
+const say=m=>$('s').textContent=m;
+
+// Skeleton: the avatar faces you, 2 m ahead
+const stage=new T.Group();stage.position.z=-2;stage.rotation.y=Math.PI;S.add(stage);
+const bones=[];
+function bone(name,parent,x,y,z,end){const b=new T.Object3D();b.name=name;b.position.set(x,y,z);b.end=end;(parent||stage).add(b);bones.push(b);
+ if(end){const e=V(...end),m=new T.Mesh(new T.BoxGeometry(Math.abs(e.x)||.08,Math.abs(e.y)||.08,Math.abs(e.z)||.08),mat(name=='Head'?0xffcf3f:0x6fd3c1));m.position.copy(e).multiplyScalar(.5);if(name=='Head')m.scale.set(2.5,1,2.5);if(name=='Chest')m.scale.set(3.5,1,1.8);b.add(m);}return b;}
+const hips=bone('Hips',null,0,1,0,[0,.2,0]),chest=bone('Chest',hips,0,.2,0,[0,.3,0]),head=bone('Head',chest,0,.35,0,[0,.22,0]);
+const limbs={};
+for(const [n,s] of [['Left',-1],['Right',1]]){
+ const u=bone(n+'Arm',chest,.19*s,.27,0,[.29*s,0,0]),f=bone(n+'ForeArm',u,.29*s,0,0,[.27*s,0,0]),h=bone(n+'Hand',f,.27*s,0,0,[.1*s,0,0]);
+ const t=bone(n+'UpLeg',hips,.1*s,0,0,[0,-.46,0]),c=bone(n+'Leg',t,0,-.46,0,[0,-.46,0]);bone(n+'Foot',c,0,-.46,0,[0,0,-.16]);
+ limbs[n]={s,u,f,h,t,c};
+}
+function limb(up,low,a,b,rest,target,pole){
+ up.updateWorldMatrix(true,false);
+ const s=up.getWorldPosition(V()),dir=target.clone().sub(s),d=T.MathUtils.clamp(dir.length(),.05,a+b-.001);dir.normalize();
+ const c=T.MathUtils.clamp((a*a+d*d-b*b)/(2*a*d),-1,1),p=pole.clone().addScaledVector(dir,-pole.dot(dir)).normalize();
+ const mid=s.clone().addScaledVector(dir,a*c).addScaledVector(p,a*Math.sqrt(1-c*c)),end=s.clone().addScaledVector(dir,d);
+ const aim=(bn,v)=>{const w=Q().setFromUnitVectors(rest,v.normalize());bn.quaternion.copy(bn.parent.getWorldQuaternion(Q()).invert().multiply(w));bn.updateWorldMatrix(false,true);};
+ aim(up,mid.clone().sub(s));aim(low,end.sub(mid));
+}
+// Walking: feet stay planted, then step when the body gets too far from them
+let dt=0,stand=1.2,prev=null;const vel=V(),feet={};
+function walk(hp,yaw){
+ const flat=V(hp.x,0,hp.z);if(prev&&dt)vel.lerp(flat.clone().sub(prev).divideScalar(dt).clampLength(0,2),.2);prev=flat;
+ for(const n in limbs){
+  const home=V(.12*limbs[n].s,.08,0).applyQuaternion(yaw).add(flat).addScaledVector(vel,.18);
+  const f=feet[n]||(feet[n]={p:home.clone(),from:V(),t:1}),other=feet[n=='Left'?'Right':'Left'],d=f.p.distanceTo(home);
+  if(d>1){f.p.copy(home);f.t=1;}
+  else if(f.t<1){f.t=Math.min(1,f.t+dt/.2);f.p.lerpVectors(f.from,home,f.t*f.t*(3-2*f.t));f.p.y=.08+Math.sin(Math.PI*f.t)*.13;}
+  else if(d>.17&&(!other||other.t>=1)){f.from.copy(f.p);f.t=0;}
+ }
+}
+// Tracked pose (player space) -> avatar. The stage turns it to face you.
+function drive(hp,hq,hands){
+ const turn=Q().setFromAxisAngle(V(0,1,0),Math.PI),toW=p=>stage.localToWorld(p.clone());
+ const yaw=Q().setFromAxisAngle(V(0,1,0),new T.Euler().setFromQuaternion(hq,'YXZ').y);
+ stand=Math.max(stand,hp.y);hips.position.set(hp.x,T.MathUtils.clamp(hp.y-stand+.98,.35,1.05),hp.z);hips.quaternion.copy(yaw);chest.quaternion.identity();
+ head.quaternion.copy(yaw.clone().invert().multiply(hq));walk(hp,yaw);stage.updateMatrixWorld(true);
+ const dv=(x,y,z)=>V(x,y,z).applyQuaternion(yaw).applyQuaternion(turn);
+ for(const n in limbs){const l=limbs[n],h=hands[n];
+  limb(l.u,l.f,.29,.27,V(l.s,0,0),toW(h.p),dv(.6*l.s,-1,.6));
+  const w=turn.clone().multiply(h.q).multiply(Q().setFromUnitVectors(V(l.s,0,0),V(0,0,-1)));
+  l.h.quaternion.copy(l.f.getWorldQuaternion(Q()).invert().multiply(w));
+  limb(l.t,l.c,.46,.46,V(0,-1,0),toW(feet[n].p),dv(0,0,-1));
+  const foot=bones.find(b=>b.name==n+'Foot');foot.quaternion.copy(l.c.getWorldQuaternion(Q()).invert().multiply(turn.clone().multiply(yaw)));
+ }
+}
+
+// Recording (30 fps) and playback
+let take=[],rec=false,play=false,loop=true,speed=1,clock=0,acc=0;
+try{take=JSON.parse(localStorage.take||'[]')}catch(e){}
+const snap=()=>({p:hips.position.toArray(),q:bones.map(b=>b.quaternion.toArray())});
+const apply=f=>{hips.position.fromArray(f.p);bones.forEach((b,i)=>b.quaternion.fromArray(f.q[i]));};
+function bvh(){
+ if(!take.length)return say('Record a take first.');
+ const num=a=>a.map(n=>n.toFixed(4)).join(' '),order=[];
+ const node=(b,d)=>{order.push(b);const i=' '.repeat(d),kids=b.children.filter(c=>bones.includes(c)),root=b==hips;
+  let o=`${i}${root?'ROOT':'JOINT'} ${b.name}\n${i}{\n${i} OFFSET ${root?'0 0 0':num(b.position.toArray())}\n${i} CHANNELS ${root?'6 Xposition Yposition Zposition':'3'} Zrotation Xrotation Yrotation\n`;
+  kids.forEach(k=>o+=node(k,d+1));
+  if(!kids.length)o+=`${i} End Site\n${i} {\n${i}  OFFSET ${num(b.end)}\n${i} }\n`;
+  return o+i+'}\n';};
+ let out='HIERARCHY\n'+node(hips,0)+`MOTION\nFrames: ${take.length}\nFrame Time: ${(1/30).toFixed(6)}\n`;
+ for(const f of take)out+=num(f.p)+' '+order.map(b=>{const e=new T.Euler().setFromQuaternion(Q().fromArray(f.q[bones.indexOf(b)]),'ZXY');return num([e.z,e.x,e.y].map(T.MathUtils.radToDeg))}).join(' ')+'\n';
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([out]));a.download='take.bvh';a.click();say('Saved take.bvh to your downloads.');
+}
+
+// Grabbable props
+const props=[];
+function addProp(o,pos){o.position.copy(pos);o.userData.v=V();o.userData.still=true;S.add(o);props.push(o);}
+const cube=()=>addProp(new T.Mesh(new T.BoxGeometry(.18,.18,.18),mat(new T.Color().setHSL(Math.random(),.6,.6))),V(Math.random()-.5,1.4,-.7));
+cube();cube();cube();
+$('f').onchange=e=>{const file=e.target.files[0];if(!file)return;file.arrayBuffer().then(buf=>new T.GLTFLoader().parse(buf,'',g=>{addProp(g.scene,V(1,0,-1.5));say('Imported '+file.name)},()=>say('Could not read that GLB. Re-export it from Blender without compression.')));};
+
+// Buttons, shared by the page and the VR panel
+const acts=[
+ ['Record / stop',()=>{rec=!rec;play=false;if(rec){take=[];acc=0;say('Recording…');}else{try{localStorage.take=JSON.stringify(take)}catch(e){}say(`Recorded ${(take.length/30).toFixed(1)} s`);}}],
+ ['Play / stop',()=>{if(!take.length)return say('Record a take first.');rec=false;play=!play;clock=0;say(play?'Playing':'Live');}],
+ ['Speed',()=>{speed=speed==1?2:speed==2?.5:1;say('Speed '+speed+'×');}],
+ ['Loop',()=>{loop=!loop;say('Loop '+(loop?'on':'off'));}],
+ ['Export BVH',bvh],['Add cube',cube]];
+const panel=new T.Group();panel.position.set(-.85,1.35,-.8);panel.rotation.y=.7;dolly.add(panel);
+const hits=[];
+function btn(name,fn,x,y){const el=document.createElement('button');el.textContent=name;el.onclick=fn;$('ui').append(el);
+ const c=document.createElement('canvas');c.width=256;c.height=56;const g=c.getContext('2d');g.fillStyle='#f2f5f3';g.fillRect(0,0,256,56);g.fillStyle='#172026';g.font='28px sans-serif';g.textAlign='center';g.fillText(name,128,38);
+ const m=new T.Mesh(new T.PlaneGeometry(.4,.088),new T.MeshBasicMaterial({map:new T.CanvasTexture(c)}));m.position.set(x,y,0);m.userData={fn,el};panel.add(m);hits.push(m);return m;}
+acts.forEach(([n,fn],i)=>btn(n,fn,0,.25-i*.1));
+
+// Imports
+function load(id,done){$(id).onchange=e=>{const file=e.target.files[0];if(!file)return;e.target.value='';file.arrayBuffer().then(buf=>new T.GLTFLoader().parse(buf,'',g=>{g.scene.traverse(o=>{if(o.isMesh)[].concat(o.material).forEach(m=>{if('metalness' in m)m.metalness=0;})});done(g.scene,file.name)},()=>say('Could not read that GLB. Export it from Blender without compression.')));};}
+
+// Map and edit mode
+let map=null,editing=false;
+function resize(k){const c=cam.getWorldPosition(V()).setY(0);map.position.sub(c).multiplyScalar(k).add(c);map.scale.multiplyScalar(k);say('Map size '+Math.round(map.scale.x*100)+'%');}
+const tools=[['Map bigger',()=>resize(1.25)],['Map smaller',()=>resize(.8)],['Map up',()=>map.position.y+=.1],['Map down',()=>map.position.y-=.1]].map(([n,fn],i)=>btn(n,()=>{if(map&&editing)fn();},.43,.25-i*.1));
+function setEdit(on){editing=on;tools.forEach(m=>{m.visible=on;m.userData.el.hidden=!on;});}
+btn('Edit map',()=>{if(!map)return say('Import a map first.');setEdit(!editing);say(editing?'Edit mode: resize or move the map.':'Map saved for this session.');},0,-.35);
+setEdit(false);
+load('mp',(m,name)=>{if(map)S.remove(map);map=m;S.add(map);grid.visible=false;say('Loaded map '+name+'. Press Edit map to resize it.');});
+
+// Avatar: copy the skeleton's motion onto a rigged model
+let avatar=null;
+const names={Hips:['hips','pelvis'],Chest:['spine2','upperchest','chest','spine1','spine'],Head:['head']};
+for(const [n,x] of [['Left','l'],['Right','r']]){const w=n.toLowerCase();
+ Object.assign(names,{[n+'Arm']:[w+'arm',w+'upperarm','upperarm'+x],[n+'ForeArm']:[w+'forearm',w+'lowerarm','forearm'+x,'lowerarm'+x],[n+'Hand']:[w+'hand','hand'+x],[n+'UpLeg']:[w+'upleg',w+'upperleg','thigh'+x,'upperleg'+x],[n+'Leg']:[w+'leg',w+'lowerleg','shin'+x,'calf'+x,'lowerleg'+x],[n+'Foot']:[w+'foot','foot'+x]});}
+load('av',(model,name)=>{
+ const found={};model.traverse(o=>{if(o.isMesh)o.frustumCulled=false;const k=o.name.toLowerCase().replace('mixamorig','').replace(/[^a-z0-9]/g,'');if(k)found[k]=found[k]||o;});
+ const map2={};for(const n in names){const k=names[n].find(k=>found[k]);if(k)map2[n]=found[k];}
+ const miss=['Hips','LeftArm','RightArm','LeftUpLeg','RightUpLeg'].filter(n=>!map2[n]);
+ if(miss.length)return say('This model needs a humanoid rig. Missing bones: '+miss.join(', '));
+ if(avatar)stage.remove(avatar.wrap);
+ const wrap=new T.Group();wrap.rotation.y=Math.PI;wrap.add(model);stage.add(wrap);stage.updateMatrixWorld(true);
+ const y=o=>o?o.getWorldPosition(V()).y:0,h=y(map2.Hips)-(map2.LeftFoot?y(map2.LeftFoot):new T.Box3().setFromObject(model).min.y);
+ if(h>0)model.scale.multiplyScalar(.92/h);stage.updateMatrixWorld(true);
+ const sq=stage.getWorldQuaternion(Q()),pairs=[];
+ for(const b of bones){const t=map2[b.name];if(!t)continue;const rest=t.getWorldQuaternion(Q());
+  const next=map2[b.name.replace(/ForeArm$/,'Hand').replace(/Arm$/,'ForeArm').replace(/UpLeg$/,'Leg').replace(/Leg$/,'Foot')];
+  if(/(Arm|Leg)$/.test(b.name)&&next){const have=next.getWorldPosition(V()).sub(t.getWorldPosition(V())).normalize(),want=V(...b.end).normalize().applyQuaternion(sq);rest.premultiply(Q().setFromUnitVectors(have,want));}
+  pairs.push([b,t,rest]);}
+ bones.forEach(b=>b.children.forEach(c=>{if(c.isMesh)c.visible=false;}));
+ avatar={wrap,pairs,hips:map2.Hips};say('Avatar loaded: '+name);
+});
+function retarget(){stage.updateMatrixWorld(true);const inv=stage.getWorldQuaternion(Q()).invert(),h=avatar.hips;
+ h.position.copy(h.parent.worldToLocal(hips.getWorldPosition(V())));
+ for(const [b,t,rest] of avatar.pairs){const d=b.getWorldQuaternion(Q()).multiply(inv);t.quaternion.copy(t.parent.getWorldQuaternion(Q()).invert().multiply(d.multiply(rest)));t.updateWorldMatrix(false,true);}}
+
+// Controllers: trigger presses buttons, grip grabs
+const ray=new T.Raycaster(),ctr={};
+[0,1].forEach(i=>{const c=R.xr.getController(i);dolly.add(c);
+ c.add(new T.Line(new T.BufferGeometry().setFromPoints([V(),V(0,0,-1)]),new T.LineBasicMaterial({color:0xffcf3f})),new T.Mesh(new T.SphereGeometry(.035),mat(0xffcf3f)));
+ c.addEventListener('connected',e=>{c.src=e.data;ctr[e.data.handedness=='left'?'Left':'Right']=c;});
+ c.addEventListener('selectstart',()=>{const o=c.getWorldPosition(V()),d=V(0,0,-1).applyQuaternion(c.getWorldQuaternion(Q()));ray.set(o,d);const h=ray.intersectObjects(hits.filter(m=>m.visible))[0];if(h)h.object.userData.fn();});
+ c.addEventListener('squeezestart',()=>{const p=c.getWorldPosition(V());const o=props.find(o=>new T.Box3().setFromObject(o).expandByScalar(.1).containsPoint(p));if(o){c.held=o;c.last=o.getWorldPosition(V());c.attach(o);o.userData.held=true;o.userData.still=false;}});
+ c.addEventListener('squeezeend',()=>{const o=c.held;if(!o)return;if(o.parent==c){S.attach(o);o.userData.held=false;}c.held=null;});
+});
+$('vr').onclick=async()=>{try{const s=await navigator.xr.requestSession('immersive-vr',{optionalFeatures:['local-floor']});stand=1.2;await R.xr.setSession(s);}catch(e){say('VR did not start. Open this page from an https web address in the Meta Quest Browser.');}};
+
+let last=0,snapped=false;
+R.setAnimationLoop(t=>{
+ dt=Math.min((t-last)/1000,.05);last=t;const vr=R.xr.isPresenting;
+ if(vr){
+  const hp=cam.getWorldPosition(V()),hq=cam.getWorldQuaternion(Q());
+  const L=ctr.Left&&ctr.Left.src.gamepad,Rt=ctr.Right&&ctr.Right.src.gamepad;
+  if(L){const y=new T.Euler().setFromQuaternion(hq,'YXZ').y,x=L.axes[2]||0,z=L.axes[3]||0;if(Math.hypot(x,z)>.15)dolly.position.add(V(x,0,z).applyAxisAngle(V(0,1,0),y).multiplyScalar(1.4*dt));}
+  if(Rt){const x=Rt.axes[2]||0;if(Math.abs(x)>.7&&!snapped){const a=-Math.sign(x)*Math.PI/6,before=cam.position.clone().applyQuaternion(dolly.quaternion);dolly.rotateY(a);dolly.position.add(before.sub(cam.position.clone().applyQuaternion(dolly.quaternion)));snapped=true;}if(Math.abs(x)<.3)snapped=false;}
+  if(!play){const hands={};for(const n in limbs){const c=ctr[n];hands[n]=c?{p:c.getWorldPosition(V()),q:c.getWorldQuaternion(Q())}:{p:V(limbs[n].s*.3,.9,0).add(V(hp.x,0,hp.z)),q:Q()};}drive(hp,hq,hands);}
+ }else if(!play){
+  const w=Math.sin(t/400);
+  drive(V(0,1.65,0),Q(),{Left:{p:V(-.45,1.05,-.1),q:Q()},Right:{p:V(.48+w*.15,1.6,-.15),q:Q()}});
+ }
+ if(rec){acc+=dt;while(acc>=1/30){take.push(snap());acc-=1/30;}}
+ if(play){clock+=dt*speed;let i=Math.floor(clock*30);if(i>=take.length){if(loop){clock=0;i=0;}else{play=false;i=take.length-1;}}apply(take[i]);}
+ for(const o of props){const u=o.userData;if(u.held){const p=o.getWorldPosition(V()),c=o.parent;u.v.copy(p).sub(c.last).divideScalar(dt||1);c.last.copy(p);continue;}
+  if(u.still)continue;u.v.y-=9.8*dt;o.position.addScaledVector(u.v,dt);const low=new T.Box3().setFromObject(o).min.y;if(low<0){o.position.y-=low;u.v.y*=-.3;u.v.x*=.8;u.v.z*=.8;}}
+ if(avatar)retarget();
+ R.render(S,cam);
+});
+onresize=()=>{cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix();R.setSize(innerWidth,innerHeight);};
+say('Desktop preview: the avatar waves so you can test recording. Enter VR to use your own movements.');
+</script></body></html>
